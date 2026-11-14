@@ -4,13 +4,14 @@ import { CATEGORIES, CAT, IN_SCOPE, isTaxLabel } from './categories.js';
 import { $, $$, esc, fmtMoney, fmtPct, fmtMonth, fmtDate, today, uid, slug, toast, num, parseSize, fmtSize } from './util.js';
 import { indexChart, spendBars, effectBars, priceSpark } from './charts.js';
 import { planImport } from './importer.js';
-import { parseReceiptText, guessCategory } from './pdfparse.js';
+import { parseReceiptText, guessCategory, expectedSum } from './pdfparse.js';
 import { similarProducts, nameKey } from './similar.js';
+import { nameDistance } from './ocrclean.js';
 import { planCatalogue } from './catalogue.js';
 import { pushPending, pushDelete, pendingLines, newToken } from './sync.js';
 import { exportExcel, exportJSON } from './excel.js';
 
-export const APP_VERSION = '2.10.0';
+export const APP_VERSION = '2.11.0';
 const UNITS = ['unité', 'kg', 'sac', 'paquet', 'boîte', 'contenant', 'bouteille', 'pot', 'litre', 'carton', 'botte', 'pain', 'douzaine', 'tablette'];
 
 const state = {
@@ -143,14 +144,18 @@ const routes = [
 
 function render() {
   const hash = location.hash || '#/';
-  if (state.draft?.editing && hash !== '#/ajouter') state.draft = null; // correction abandonnée
+  if (state.draft?.editing && hash !== '#/ajouter') { state.draft = null; db.setMeta('draft', null); } // correction abandonnée
   for (const [re, fn] of routes) {
     const m = hash.match(re);
     if (m) {
       const main = $('#view');
+      // Même écran redessiné (ligne ajoutée ou retirée, achat confirmé) : on reste où l'on était.
+      const same = state.shown === hash;
+      const y = window.scrollY;
       main.innerHTML = fn(...m.slice(1).map(decodeURIComponent));
-      main.focus({ preventScroll: true });
-      window.scrollTo(0, 0);
+      if (!same) main.focus({ preventScroll: true });
+      window.scrollTo(0, same ? y : 0);
+      state.shown = hash;
       $$('.tabbar a').forEach((a) => a.setAttribute('aria-current', hash.startsWith(a.getAttribute('href')) && (a.getAttribute('href') !== '#/' || hash === '#/') ? 'page' : 'false'));
       state.after?.();
       state.after = null;
@@ -293,7 +298,11 @@ function viewAdd() {
   if (!state.draft) state.draft = { date: today(), store: '', lines: [emptyLine(), emptyLine(), emptyLine()] };
   const d = state.draft;
   const names = [...new Set(state.data.products.filter((p) => p.category !== 'hors').map((p) => p.name))].sort((a, b) => a.localeCompare(b, 'fr'));
-  state.after = () => bindAdd();
+  state.after = () => {
+    bindAdd();
+    // Moteur de lecture chargé d'avance si la photo a déjà servi : la lecture démarre sans attente.
+    if (!d.editing && state.photoUsed && navigator.onLine !== false) import('./ocr.js').then((m) => m.warmUp()).catch(() => {});
+  };
   if (d.editing) {
     return `<a class="back" href="#/recus/${encodeURIComponent(d.editing)}" id="cancel-edit">Annuler</a>
   <header class="page-head"><h1>Modifier le reçu</h1><p class="muted">Corrige un produit, une quantité ou un montant ; les lignes modifiées sont renvoyées au Google Sheet.</p></header>
@@ -306,7 +315,9 @@ function viewAdd() {
     <label class="btn file"><input type="file" id="photo-gallery" accept="image/*">Choisir une photo existante</label>
     <label class="btn file"><input type="file" id="pdf-file" accept="application/pdf,.pdf">Lire un PDF (Lufa, reçu en ligne…)</label>
     <label class="btn file"><input type="file" id="import-file" accept="application/json,.json">Importer un fichier de reçus préparé par Claude</label>
-    <p class="muted small" id="import-status">La photo et le PDF sont lus sur ce téléphone, rien n’est envoyé. Pour une photo : reçu à plat, bien éclairé, qui remplit l’écran (un long reçu peut se prendre en deux photos). Vérifie chaque ligne avant d’enregistrer. Les noms que tu corriges sont retenus pour les prochaines fois.</p>
+    ${state.readNote
+    ? `<p class="status ${state.readNote.cls}" id="import-status" role="status">${esc(state.readNote.text)}</p>`
+    : '<p class="muted small" id="import-status">La photo et le PDF sont lus sur ce téléphone, rien n’est envoyé. Pour une photo : reçu à plat, bien éclairé, qui remplit l’écran ; un long reçu se prend en deux photos, la deuxième s’ajoute à la suite. Vérifie chaque ligne avant d’enregistrer : les noms que tu corriges sont retenus pour les prochaines fois.</p>'}
   </section>
   ${receiptForm(d, names)}`;
 }
@@ -325,6 +336,7 @@ function receiptForm(d, names) {
     <button type="button" class="btn ghost" id="add-line">Ajouter une ligne</button>
     <div class="total-line"><span>Total des lignes, hors taxes</span><strong id="sum">${fmtMoney(sumDraft())}</strong></div>
     <button class="btn primary wide" type="submit">${d.editing ? 'Enregistrer les corrections' : 'Enregistrer le reçu'}</button>
+    ${!d.editing && draftHasContent(d) ? '<button type="button" class="btn ghost" id="clear-draft">Vider le formulaire</button>' : ''}
   </form>`;
 }
 
@@ -333,6 +345,7 @@ function lineRow(l, i) {
   const low = l.confidence !== null && l.confidence < 0.7;
   return `<fieldset class="line${low ? ' low' : ''}" data-i="${i}">
     <legend class="sr-only">Ligne ${i + 1}</legend>
+    ${l.crop ? `<img class="crop" src="${esc(l.crop)}" alt="Cette ligne sur la photo du reçu" loading="lazy">` : ''}
     ${l.raw ? `<p class="raw">${esc(l.raw)}${low ? ' · à vérifier' : ''}</p>` : ''}
     <input class="f-name" data-f="name" list="products" value="${esc(l.name)}" placeholder="Produit" aria-label="Produit">
     <div class="line-nums">
@@ -351,6 +364,18 @@ function lineRow(l, i) {
 }
 
 const sumDraft = () => state.draft.lines.reduce((a, l) => a + (num(l.amount) || 0), 0);
+
+// Le reçu en cours de saisie est gardé sur l'appareil : une mise à jour de l'app, un rechargement ou
+// l'appareil photo qui ferme l'onglet ne font plus perdre les lignes déjà lues ou corrigées.
+const draftHasContent = (d) => !!d && d.lines.some((l) => l.name.trim() || num(l.amount));
+let draftTimer = null;
+function saveDraftSoon() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    const d = state.draft;
+    db.setMeta('draft', draftHasContent(d) ? d : null).catch(() => {});
+  }, 400);
+}
 
 function bindAdd() {
   const form = $('#receipt-form');
@@ -375,10 +400,18 @@ function bindAdd() {
       $('.line-hint', fs).textContent = p ? `${p.name} · ${CAT[p.category]?.short || ''} · ${p.unit}` : (t.value ? 'Nouveau produit : choisis sa catégorie.' : '');
     }
     $('#sum').textContent = fmtMoney(sumDraft());
+    saveDraftSoon();
   });
   form.addEventListener('click', (e) => {
     const del = e.target.closest('[data-del]');
-    if (del) { state.draft.lines.splice(Number(del.dataset.del), 1); render(); }
+    if (del) { state.draft.lines.splice(Number(del.dataset.del), 1); saveDraftSoon(); render(); }
+  });
+  $('#clear-draft')?.addEventListener('click', () => {
+    if (!confirm('Vider le formulaire ? Les lignes non enregistrées sont effacées.')) return;
+    state.draft = null;
+    state.readNote = null;
+    db.setMeta('draft', null);
+    render();
   });
   $('#add-line').addEventListener('click', () => {
     state.draft.lines.push(emptyLine());
@@ -395,7 +428,7 @@ function bindAdd() {
   $('#pdf-file')?.addEventListener('change', onPdfFile);
   $('#photo-file')?.addEventListener('change', onPhotoFile);
   $('#photo-gallery')?.addEventListener('change', onPhotoFile);
-  $('#cancel-edit')?.addEventListener('click', () => { state.draft = null; });
+  $('#cancel-edit')?.addEventListener('click', () => { state.draft = null; db.setMeta('draft', null); });
   $$('.chip[data-pid]').forEach((c) => c.addEventListener('click', () => addFrequent(c.dataset.pid)));
 }
 
@@ -425,6 +458,7 @@ function addFrequent(pid) {
     qty: String(l.qty).replace('.', ','), amount: l.amount.toFixed(2).replace('.', ',') };
   const empty = state.draft.lines.findIndex((x) => !x.name.trim());
   if (empty >= 0) state.draft.lines[empty] = line; else state.draft.lines.push(line);
+  saveDraftSoon();
   render();
 }
 
@@ -437,11 +471,12 @@ async function onPdfFile(e) {
 }
 
 async function onPhotoFile(e) {
-  const status = () => $('#import-status');
-  await readDocument(e, 'photo', async () => {
+  await readDocument(e, 'photo', async (status) => {
     const { photoToLines } = await import('./ocr.js');
+    state.photoUsed = true;
+    db.setMeta('photoUsed', true); // le moteur sera chargé d'avance aux prochaines visites de cet écran
     return photoToLines(e.target.files[0], (p, pass) => {
-      if (status()) status().textContent = `${pass > 1 ? 'Deuxième lecture, plus fine' : 'Lecture de la photo'}… ${Math.round(p * 100)} %`;
+      status.textContent = `${pass > 1 ? 'Deuxième lecture (la somme ne boucle pas encore avec le reçu)' : 'Lecture de la photo'}… ${Math.round(p * 100)} %`;
     });
   }, 'Aucun texte lisible sur cette photo. Reprends-la bien à plat, avec un bon éclairage, le reçu entier dans le cadre.');
 }
@@ -450,67 +485,113 @@ async function readDocument(e, label, getLines, emptyMsg) {
   const file = e.target.files?.[0];
   if (!file) return;
   const status = $('#import-status');
-  status.textContent = label === 'photo' ? 'Lecture de la photo… (la première fois, le moteur se prépare)' : 'Lecture du PDF…';
+  const photo = label === 'photo';
+  status.textContent = photo ? 'Lecture de la photo… (la première fois, le moteur se prépare)' : 'Lecture du PDF…';
   status.classList.remove('error');
   status.classList.add('busy');
+  $$('.scan-box input').forEach((i) => { i.disabled = true; }); // une lecture à la fois
   try {
-    const text = await getLines();
+    const text = await getLines(status);
     const parsed = parseReceiptText(text);
     if (!parsed.lines.length) {
       status.textContent = text.length
-        ? `Aucune ligne de produit reconnue dans ${label === 'photo' ? 'cette photo' : 'ce PDF'}. Reprends-la plus nette, ou saisis le reçu ci-dessous.`
+        ? `Aucune ligne de produit reconnue dans ${photo ? 'cette photo. Reprends-la plus nette' : 'ce PDF. Vérifie le fichier'}, ou saisis le reçu ci-dessous.`
         : emptyMsg;
       status.classList.add('error');
       return;
     }
-    applyParsed(parsed, label);
+    applyParsed(parsed, label, text);
   } catch (err) {
-    status.textContent = `Lecture de la ${label === 'photo' ? 'photo' : 'PDF'} impossible : ${err.message}`.replace('de la PDF', 'du PDF');
+    status.textContent = `Lecture ${photo ? 'de la photo' : 'du PDF'} impossible : ${err.message}`;
     status.classList.add('error');
   } finally {
-    status.classList?.remove('busy');
+    status.classList.remove('busy');
+    $$('.scan-box input').forEach((i) => { i.disabled = false; });
     e.target.value = '';
   }
 }
 
-function applyParsed(parsed, label) {
-  {
-    const aliases = state.aliases;
-    const P = new Map(state.data.products.map((p) => [p.id, p]));
-    const kg = (l) => (l.unit === 'kg' ? { unit: 'kg', strict: true } : {});
-    const find = (name, l) => findProduct(name, kg(l).unit, kg(l));
-    // Une photo se lit moins bien : les lignes restent « à confirmer » (confiance plus basse).
-    const cap = label === 'photo' ? 0.69 : 1;
-    state.draft = {
-      date: parsed.date || today(),
-      store: parsed.store || '',
-      lines: parsed.lines.map((l) => {
-        const bare = l.name.replace(/\s*\d+(?:[,.]\d+)?\s?(?:kg|g|ml|l)\b/i, '').trim();
-        // Un article pesé (kg) ne rejoint qu'un produit vendu au kg : un prix au kg n'est pas un prix au sac.
-        const known = (aliases[slug(l.name)] && P.get(aliases[slug(l.name)]))
-          || find(l.name, l) || (bare !== l.name && find(bare, l)) || null;
-        const guess = !known && l.unit !== 'kg' && findByPrefix(bare);
-        return {
-          ...emptyLine(),
-          name: (known || guess) ? (known || guess).name : l.name, productId: (known || guess)?.id || null, rawName: l.name,
-          unit: (known || guess) ? (known || guess).unit : l.unit, category: (known || guess) ? (known || guess).category : guessCategory(l.name, l.section),
-          qty: String(l.qty).replace('.', ','), amount: l.amount.toFixed(2).replace('.', ','),
-          size: l.size || '', regularPrice: l.regularPrice ? String(l.regularPrice).replace('.', ',') : '',
-          raw: l.raw, confidence: Math.min(cap, known ? 0.9 : guess ? 0.6 : 0.5),
-        };
-      }),
+/**
+ * Libellé lu sur une photo → produit déjà connu, à quelques lettres près : l'OCR ne lit jamais deux fois
+ * exactement la même chose (« OIKO NAT-XIR CRE » pour « OIKO NAT XTR CRE », retenu lors d'un reçu précédent).
+ */
+function findFuzzy(name, unit) {
+  const key = slug(name);
+  if (key.replace(/-/g, '').length < 6) return null;
+  const P = new Map(state.data.products.map((p) => [p.id, p]));
+  let best = null;
+  let bestD = 0.26; // au plus un quart des caractères différents
+  const consider = (label, id) => {
+    const p = P.get(id);
+    if (!p || p.category === 'hors' || (unit === 'kg') !== (p.unit === 'kg')) return;
+    if (Math.abs(label.length - key.length) > key.length * 0.3) return;
+    const d = nameDistance(key, label);
+    if (d < bestD) { bestD = d; best = p; }
+  };
+  for (const [label, id] of Object.entries(state.aliases)) consider(label, id);
+  for (const p of state.data.products) consider(slug(p.name), p.id);
+  return best;
+}
+
+function applyParsed(parsed, label, text = []) {
+  const photo = label === 'photo';
+  const aliases = state.aliases;
+  const P = new Map(state.data.products.map((p) => [p.id, p]));
+  const kg = (l) => (l.unit === 'kg' ? { unit: 'kg', strict: true } : {});
+  const find = (name, l) => findProduct(name, kg(l).unit, kg(l));
+  // Image de chaque ligne sur la photo : texte de la ligne → vignette (deux lignes identiques ont chacune la leur).
+  const crops = new Map();
+  (text.crops || []).forEach((c, i) => {
+    const k = String(text[i]).replace(/\s+/g, ' ').trim();
+    if (c) crops.set(k, [...(crops.get(k) || []), c]);
+  });
+  // Une photo se lit moins bien : les lignes restent « à vérifier » (confiance plus basse).
+  const cap = photo ? 0.69 : 1;
+  const lines = parsed.lines.map((l) => {
+    const bare = l.name.replace(/\s*\d+(?:[,.]\d+)?\s?(?:kg|g|ml|l)\b/i, '').trim();
+    // Un article pesé (kg) ne rejoint qu'un produit vendu au kg : un prix au kg n'est pas un prix au sac.
+    const known = (aliases[slug(l.name)] && P.get(aliases[slug(l.name)]))
+      || find(l.name, l) || (bare !== l.name && find(bare, l)) || null;
+    const guess = !known && ((l.unit !== 'kg' && findByPrefix(bare)) || (photo && findFuzzy(l.name, l.unit)));
+    const p = known || guess;
+    return {
+      ...emptyLine(),
+      name: p ? p.name : l.name, productId: p?.id || null, rawName: l.name,
+      unit: p ? p.unit : l.unit, category: p ? p.category : guessCategory(l.name, l.section),
+      qty: String(l.qty).replace('.', ','), amount: l.amount.toFixed(2).replace('.', ','),
+      size: l.size || '', regularPrice: l.regularPrice ? String(l.regularPrice).replace('.', ',') : '',
+      raw: l.raw, crop: crops.get(l.raw)?.shift() || null, confidence: Math.min(cap, known ? 0.9 : guess ? 0.6 : 0.5),
     };
-    const sum = parsed.lines.reduce((a, l) => a + l.amount, 0);
-    render();
-    const todo = state.draft.lines.filter((l) => !l.productId).length;
-    // Le sous-total imprimé sert de contrôle : s'il ne concorde pas, une ligne manque ou un montant est mal lu.
-    const ref = parsed.subtotal ?? (label === 'photo' ? parsed.total : null);
-    const gap = ref != null ? Math.round((ref - sum) * 100) / 100 : null;
-    const check = gap == null ? (parsed.total ? ` · articles ${fmtMoney(sum)} (total du document avec taxes et frais : ${fmtMoney(parsed.total)})` : '')
-      : Math.abs(gap) <= 0.05 ? ` · la somme concorde avec le sous-total du reçu (${fmtMoney(ref)})`
-      : ` · attention : les lignes font ${fmtMoney(sum)}, le reçu ${fmtMoney(ref)} (écart ${fmtMoney(gap)}) ; une ligne manque ou un montant est mal lu`;
-    toast(`${parsed.lines.length} lignes lues${todo ? `, ${todo} nouveaux produits à vérifier` : ''}${check}.${label === 'photo' && (gap == null || Math.abs(gap) > 0.05) ? ' Vérifie les montants.' : ''}`);
+  });
+  // Suite d'un long reçu pris en deux photos : les lignes s'ajoutent, sans celles déjà lues sur la photo précédente.
+  const prior = photo && !state.draft?.editing && draftHasContent(state.draft) ? state.draft.lines.filter((l) => l.name.trim() || num(l.amount)) : null;
+  let overlap = 0;
+  if (prior) {
+    const tail = prior.slice(-4).map((l) => `${slug(l.rawName || l.name)}|${l.amount}`);
+    let fresh = lines;
+    while (fresh.length && tail.includes(`${slug(fresh[0].rawName)}|${fresh[0].amount}`)) { fresh = fresh.slice(1); overlap++; }
+    state.draft = { ...state.draft, store: state.draft.store || parsed.store || '', lines: [...prior, ...fresh] };
+  } else {
+    state.draft = { date: parsed.date || today(), store: parsed.store || '', source: photo ? 'photo' : 'pdf', lines };
   }
+  const sum = sumDraft();
+  const todo = state.draft.lines.filter((l) => !l.productId).length;
+  // Le bas du reçu sert de contrôle : sous-total, sinon total ou montant payé moins les taxes.
+  const ref = photo ? expectedSum(parsed) : parsed.subtotal;
+  const gap = ref != null ? Math.round((ref - sum) * 100) / 100 : null;
+  const fixed = text.info?.fixed || 0;
+  const check = gap == null
+    ? (photo ? ' Total du reçu illisible : vérifie les montants.' : (parsed.total ? ` Articles : ${fmtMoney(sum)} (total du document avec taxes et frais : ${fmtMoney(parsed.total)}).` : ''))
+    : Math.abs(gap) <= 0.05 ? ` La somme concorde avec le reçu (${fmtMoney(ref)})${fixed ? `, après correction de ${fixed} montant${fixed > 1 ? 's' : ''} lu${fixed > 1 ? 's' : ''} de deux façons` : ''}.`
+      : ` Attention : les lignes font ${fmtMoney(sum)}, le reçu ${fmtMoney(ref)} (écart de ${fmtMoney(Math.abs(gap))}) : ${gap > 0 ? 'une ligne manque' : 'une ligne est en trop'} ou un montant est mal lu.`;
+  const count = prior ? `${lines.length - overlap} lignes ajoutées à la suite (${state.draft.lines.length} en tout${overlap ? `, ${overlap} déjà lues ignorées` : ''}).` : `${lines.length} lignes lues.`;
+  state.readNote = {
+    text: `${count}${check}${todo ? ` ${todo} produit${todo > 1 ? 's' : ''} à nommer.` : ''}`,
+    cls: gap != null && Math.abs(gap) <= 0.05 ? 'good' : gap != null || photo ? 'warn' : '',
+  };
+  saveDraftSoon();
+  render();
+  $('#receipt-form')?.scrollIntoView({ block: 'start' });
 }
 
 async function onImportFile(e) {
@@ -562,7 +643,7 @@ async function saveDraft() {
   const editing = d.editing ? state.data.receipts.find((r) => r.id === d.editing) : null;
   const receipt = editing
     ? { ...editing, date: d.date, storeId: store.id, updatedAt: new Date().toISOString() }
-    : { id: uid('r'), date: d.date, storeId: store.id, source: d.lines.some((l) => l.rawName) ? 'pdf' : 'manuel', total: null, createdAt: new Date().toISOString() };
+    : { id: uid('r'), date: d.date, storeId: store.id, source: d.lines.some((l) => l.rawName) ? (d.source || 'pdf') : 'manuel', total: null, createdAt: new Date().toISOString() };
   const headerChanged = editing && (editing.date !== d.date || editing.storeId !== store.id);
   const newProducts = [];
   const outLines = lines.map((l, pos) => {
@@ -589,6 +670,9 @@ async function saveDraft() {
     return same ? { ...o, pos } : fresh;
   });
   const total = outLines.reduce((a, l) => a + l.amount, 0);
+  // Reçu lu sur photo : un libellé mal lu ne doit pas devenir un produit du catalogue sans que tu l'aies vu.
+  if (d.source === 'photo' && newProducts.length
+    && !confirm(`${newProducts.length} nouveau${newProducts.length > 1 ? 'x' : ''} produit${newProducts.length > 1 ? 's' : ''} ${newProducts.length > 1 ? 'seront créés' : 'sera créé'} avec ${newProducts.length > 1 ? 'ces noms' : 'ce nom'} :\n${newProducts.map((p) => `• ${p.name}`).join('\n')}\n\nLes noms sont-ils justes ? (Annuler pour les corriger.)`)) return;
   // Prix inhabituel par rapport aux achats précédents du produit : format, poids ou quantité mal saisis ?
   const P = new Map([...state.data.products, ...newProducts].map((p) => [p.id, p]));
   const fresh = outLines.map((l) => ({ ...l, product: P.get(l.productId), date: d.date }));
@@ -626,6 +710,9 @@ async function saveDraft() {
   await db.put('receipts', receipt);
   await db.put('lines', outLines);
   state.draft = null;
+  state.readNote = null;
+  clearTimeout(draftTimer);
+  await db.setMeta('draft', null);
   await reload();
   toast(editing ? 'Reçu corrigé.' : `Reçu enregistré : ${outLines.length} articles, ${fmtMoney(total)}.`, 'ok');
   trySync();
@@ -920,7 +1007,7 @@ async function applyFix(l, patch) {
 }
 
 // ---------- Reçus ----------
-const SOURCES = { migration: 'historique', 'ancienne-app': 'ancienne app', pdf: 'PDF', manuel: 'saisi', import: 'importé' };
+const SOURCES = { migration: 'historique', 'ancienne-app': 'ancienne app', pdf: 'PDF', photo: 'photo', manuel: 'saisi', import: 'importé' };
 /** Étiquette de fiabilité d'un reçu : validé par l'utilisateur, fiable (prix cohérents) ou à confirmer. */
 const trustTag = (r, todo) => (r.validatedAt ? '<span class="tag ok">validé</span>'
   : todo ? `<span class="tag warn">${todo} à confirmer</span>` : '<span class="tag ok">fiable</span>');
@@ -1113,6 +1200,9 @@ async function start() {
     }
     state.official = await fetch('./data/ipc-quebec.json', { cache: 'no-cache' }).then((r) => r.json()).catch(() => ({ points: [] }));
     await reload();
+    state.photoUsed = await db.getMeta('photoUsed', false);
+    const draft = await db.getMeta('draft', null);
+    if (draftHasContent(draft) && (!draft.editing || state.data.receipts.some((r) => r.id === draft.editing))) state.draft = draft;
     if (seeded) toast(`Historique importé : ${state.data.lines.filter((l) => l.id.startsWith('mig-')).length} articles depuis ${fmtMonth(state.derived.series[0]?.month || '2023-12')}.`, 'ok');
   } catch (err) {
     $('#view').innerHTML = `<p class="notice">Impossible de charger les données : ${esc(err.message)}</p>`;

@@ -32,7 +32,11 @@ async function post(settings, body) {
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify({ token: settings.sheetToken, ...body }),
   });
-  const out = await res.json();
+  let out;
+  try { out = await res.json(); } catch {
+    // Page Web au lieu d'une réponse du script : adresse d'une ancienne version, ou accès non réglé sur « Tout le monde ».
+    throw new Error('le script Google a répondu par une page Web : vérifie l’adresse (/exec) et que le déploiement est accessible à « Tout le monde »');
+  }
   if (!out.ok) throw new Error(out.erreur || 'Le Sheet a refusé l’envoi.');
   return out;
 }

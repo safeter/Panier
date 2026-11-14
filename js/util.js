@@ -41,8 +41,10 @@ export function toast(msg, kind = '') {
   el.setAttribute('role', 'status');
   el.textContent = msg;
   document.body.append(el);
-  setTimeout(() => el.classList.add('out'), 2600);
-  setTimeout(() => el.remove(), 3000);
+  // Temps de lecture : 2,6 s au moins, plus long pour un message long (environ 15 caractères par seconde).
+  const ms = Math.min(9000, Math.max(2600, String(msg).length * 65));
+  setTimeout(() => el.classList.add('out'), ms);
+  setTimeout(() => el.remove(), ms + 400);
 }
 
 /** Parse un nombre saisi à la québécoise (« 3,49 » ou « 3.49 »). */

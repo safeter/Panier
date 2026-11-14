@@ -24,7 +24,20 @@ Application web installable (PWA), en français, pensée pour le téléphone.
 - Toutes les données restent sur le téléphone (IndexedDB). Sauvegarde et restauration par fichier JSON dans Réglages ; export Excel.
 - L'historique de décembre 2023 à janvier 2026 (Google Sheet « Suivi_depenses_V2 ») est chargé au premier lancement depuis `data/seed.json`, sans les dépenses hors épicerie (assurances, garderie, téléphone…). Les reçus de mai 2026 de l'ancienne app et le nettoyage du catalogue s'appliquent ensuite une seule fois (`data/patches/`).
 - Catalogue : noms au format « Générique précision (Marque) » ; un ancien nom reste reconnu aux saisies et aux PDF. Chaque reçu enregistré peut être corrigé (Reçus → Modifier ce reçu).
-- Aucune clé API. Les reçus sont saisis à la main (raccourcis d'achats fréquents), lus depuis un PDF sur le téléphone (commandes Lufa, reçus en ligne ; pdf.js intégré dans `vendor/`), lus depuis une photo (OCR Tesseract.js, français, intégré dans `vendor/tesseract/` : correction de l'éclairage, lecture fragment par fragment puis reconstitution des lignes courbes, codes-barres et codes de taxe retirés, quantités et poids de la ligne suivante recalculés, contrôle avec le sous-total imprimé et deuxième lecture s'il ne concorde pas ; chaque ligne reste à vérifier), ou importés depuis un fichier préparé par Claude : voir [FORMAT-IMPORT.md](FORMAT-IMPORT.md). Les libellés corrigés sont retenus.
+- Aucune clé API. Les reçus sont saisis à la main (raccourcis d'achats fréquents), lus depuis un PDF sur le téléphone (commandes Lufa, reçus en ligne ; pdf.js intégré dans `vendor/`), lus depuis une photo (voir « Lecture d'une photo de reçu » plus bas), ou importés depuis un fichier préparé par Claude : voir [FORMAT-IMPORT.md](FORMAT-IMPORT.md). Les libellés corrigés sont retenus.
+
+## Lecture d'une photo de reçu
+
+Tout se passe sur le téléphone (Tesseract.js et son modèle français, dans `vendor/tesseract/`) ; rien n'est envoyé.
+
+1. **Nettoyage** : niveaux de gris, puis chaque pixel est divisé par la luminosité locale du papier (ombre du téléphone, papier froissé).
+2. **Repérage** : lecture en mode « texte épars » ; les fragments sont regroupés en lignes en suivant la pente de chacune (reçu de biais ou froissé).
+3. **Relecture** : chaque ligne est redressée, prolongée sur toute la largeur du reçu, et l'ensemble est relu comme un texte droit : un prix manqué à la première étape est retrouvé.
+4. **Mise en forme** (`js/ocrclean.js`) : codes-barres, codes PLU et codes de taxe retirés ; quantité, poids ou offre de la ligne suivante rattachés au produit et recalculés (« 2 @ 2/$11.00 », « 1.475 kg @ $1.96/kg ») ; rabais membre déduit ; rayons imprimés gardés comme indice de catégorie.
+5. **Contrôle** : la somme des lignes doit égaler le sous-total imprimé (à défaut, le total ou le montant payé moins les taxes). Si elle ne boucle pas, la photo est relue une deuxième fois à une autre échelle ; les lectures sont réunies par vote ligne par ligne, et un montant lu de deux façons est tranché par le sous-total.
+6. **Validation** : chaque ligne proposée montre l'image de la ligne sur le reçu. Un libellé proche d'un libellé déjà corrigé (à quelques lettres près) est rattaché au même produit. Un long reçu se prend en deux photos : la deuxième s'ajoute à la suite.
+
+Le reçu en cours de saisie est gardé sur l'appareil jusqu'à son enregistrement (rechargement, mise à jour de l'app, appareil photo qui ferme l'onglet).
 
 ## Développement
 
@@ -42,7 +55,9 @@ node scripts/update-ipc.mjs      # met à jour data/ipc-quebec.json
 | `js/db.js` | Stockage local IndexedDB |
 | `js/app.js` | Écrans et navigation |
 | `js/importer.js` | Import de reçus (fichier JSON), testé |
-| `js/pdfparse.js` | Découpage d'un PDF en lignes d'achat, testé |
+| `js/pdfparse.js` | Découpage du texte d'un reçu (PDF ou photo) en lignes d'achat, testé |
+| `js/ocr.js` | Lecture d'une photo : nettoyage, repérage, relecture, lectures multiples |
+| `js/ocrclean.js` | Mise en forme du texte lu, vote entre lectures, contrôle par le sous-total, testé |
 | `js/similar.js` | Produits en double probables, d'après le nom, testé |
 | `js/catalogue.js` | Renommages, fusions et suppressions du catalogue (`data/patches/`), testé |
 | `js/sync.js` | Envoi au Google Sheet (voir `apps-script/`) |

@@ -11,7 +11,8 @@ const STORES = [
 ];
 
 const MONEY = /(-?\d{1,4}(?:[  ]?\d{3})*[,.]\d{2})\s*\$?/g;
-const SKIP = /(sous[- ]?total|^total|\btotal\b|\btps\b|\btvq\b|\bhst\b|\bgst\b|\bqst\b|taxe|\btax\b|livraison|frais|pourboire|paiement|visa|mastercard|amex|interac|débit|crédit|credit|solde|monnaie|change\b|économi|points?\b|consigne|subtotal|delivery|shipping|\btip\b|montant|balance|remboursement|carte cadeau|n° de commande|commande n|order #)/i;
+const PAID = /(visa|mastercard|master card|amex|interac|d[ée]bit|cr[ée]dit|comptant|cash|paiement|montant pay)/i;
+const SKIP = /(type de trans|\bcompte\b|nombre d.articles|approuv|autoris|sous[- ]?total|^total|\btotal\b|\btps\b|\btvq\b|\bhst\b|\bgst\b|\bqst\b|taxe|\btax\b|livraison|frais|pourboire|paiement|visa|mastercard|amex|interac|débit|crédit|credit|solde|monnaie|change\b|économi|points?\b|consigne|subtotal|delivery|shipping|\btip\b|montant|balance|remboursement|carte cadeau|n° de commande|commande n|order #)/i;
 const TAX_LINE = /^\s*(?:\*+\s*)?(?:tps|tvq|tvh|tax(?:e|es)?|hst|gst|qst|pst)\b/i;
 const DISCOUNT = /(rabais|escompte|promo|coupon|discount|réduction|reduction|économie|prix des membres|prix membre|membre)/i;
 
@@ -83,11 +84,12 @@ function parseLufa(lines) {
 
 /**
  * @param {string[]} lines lignes de texte du document, dans l'ordre de lecture
- * @returns {{date: string|null, store: string, total: number|null, lines: Array}}
+ * @returns {{date: string|null, store: string, total: number|null, subtotal: number|null, taxes: number, paid: number|null, lines: Array}}
+ *   subtotal, total, taxes, paid : montants imprimés au bas du reçu, quand ils sont lisibles
  */
 export function parseReceiptText(lines) {
   const text = lines.join('\n');
-  const out = { date: findDate(text), store: findStore(text), total: null, subtotal: null, lines: [] };
+  const out = { date: findDate(text), store: findStore(text), total: null, subtotal: null, taxes: 0, paid: null, lines: [] };
   if (out.store === 'Fermes Lufa') {
     out.lines = parseLufa(lines);
     const t = text.match(/\bTOTAL\s+(\d+[,.]\d{2})\s*\$/);
@@ -95,6 +97,7 @@ export function parseReceiptText(lines) {
     if (out.lines.length) return out;
   }
   let section = '';
+  let ended = false; // vrai après le sous-total ou le total, quand des articles les précèdent
   for (const rawLine of lines) {
     const raw = rawLine.replace(/\s+/g, ' ').trim();
     if (!raw) continue;
@@ -105,11 +108,13 @@ export function parseReceiptText(lines) {
     const last = prices[prices.length - 1];
     // Le montant de la ligne est le dernier prix en fin de ligne.
     // Après le montant, seuls des codes de taxe sont admis (« 4,99 FP », « 2,49 T », « 3,99 * »).
-    if (!/^[\s$]*[A-Z*]{0,4}\s*$/.test(raw.slice(last.index + last[0].length))) continue;
+    if (!/^[\s$]*(?:[A-Z*]{0,4}|CAD\$?)\s*$/.test(raw.slice(last.index + last[0].length))) continue;
     const amount = num(last[1]);
-    if (/(?:sous|sub|[a-z]?ous)[\s-]*total/i.test(raw)) { out.subtotal = Math.abs(amount); continue; }
-    if (/^\s*total\b/i.test(raw) || /\btotal\b/i.test(raw) && !/sous/i.test(raw)) {
+    // « SOUS-TOTAL », « TOTAL » (et leurs lectures approximatives sur photo : « sOUS- TOTA », « TOTA »).
+    if (/(?:sous|sub|[a-z]?ous)[\s-]*tota/i.test(raw)) { out.subtotal = Math.abs(amount); ended = out.lines.length > 0; continue; }
+    if (/^\W*tota[l1i]?\b/i.test(raw) || /\btotal\b/i.test(raw) && !/sous/i.test(raw)) {
       out.total = Math.abs(amount);
+      ended = out.lines.length > 0;
       continue;
     }
     if (DISCOUNT.test(raw) || amount < 0) {
@@ -122,7 +127,11 @@ export function parseReceiptText(lines) {
       }
       continue;
     }
-    if (SKIP.test(raw) || TAX_LINE.test(raw)) continue;
+    if (TAX_LINE.test(raw)) { out.taxes = Math.round((out.taxes + Math.abs(amount)) * 100) / 100; continue; }
+    if (PAID.test(raw)) { out.paid = Math.abs(amount); continue; } // montant payé : sert de contrôle si le total est illisible
+    if (SKIP.test(raw)) continue;
+    // Après le total d'un reçu, il n'y a plus d'articles : paiement, points, numéros de transaction.
+    if (ended) continue;
 
     // Colonnes en fin de ligne : [quantité] [prix unitaire] montant ; le nom est tout ce qui précède.
     let end = last.index;
@@ -176,4 +185,14 @@ export function guessCategory(name, section = '') {
   for (const [cat, re] of CAT_WORDS) if (re.test(n)) return cat;
   for (const [re, cat] of SECTION_CAT) if (re.test(section)) return cat;
   return 'autres';
+}
+
+/**
+ * Montant auquel la somme des lignes doit arriver : le sous-total imprimé, sinon le total (ou le montant payé)
+ * moins les taxes. null si rien n'est lisible au bas du reçu.
+ */
+export function expectedSum(parsed) {
+  if (parsed.subtotal != null) return parsed.subtotal;
+  const total = parsed.total ?? parsed.paid;
+  return total != null ? Math.round((total - (parsed.taxes || 0)) * 100) / 100 : null;
 }

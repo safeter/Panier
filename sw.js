@@ -1,5 +1,8 @@
 // Service worker : réseau d'abord pour l'app (mises à jour immédiates), cache pour le hors ligne.
-const VERSION = 'panier-v2.10.0';
+const VERSION = 'panier-v2.11.0';
+// Moteurs de lecture (OCR, PDF) : gros fichiers qui ne changent pas d'une version à l'autre de l'app.
+// Cache à part, gardé aux mises à jour : pas de nouveau téléchargement de 5 Mo, et lecture possible hors ligne.
+const ENGINES = 'panier-moteurs-v1';
 const SHELL = [
   './', './index.html', './manifest.webmanifest', './css/app.css',
   './js/app.js', './js/calc.js', './js/db.js', './js/util.js', './js/charts.js',
@@ -16,7 +19,7 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys()
-    .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+    .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== ENGINES).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
@@ -24,6 +27,15 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
   if (url.hostname.endsWith('script.google.com') || url.hostname.endsWith('googleusercontent.com')) return;
+
+  // Moteurs de lecture : cache d'abord (pas d'aller-retour réseau à chaque photo).
+  if (url.origin === location.origin && url.pathname.includes('/vendor/')) {
+    e.respondWith(caches.open(ENGINES).then((c) => c.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request).then((res) => {
+      if (res.ok) c.put(e.request, res.clone());
+      return res;
+    }))));
+    return;
+  }
 
   // Fichiers de l'app : réseau d'abord (toujours la dernière version en ligne), cache si hors ligne.
   if (url.origin === location.origin) {
