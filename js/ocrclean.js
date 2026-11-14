@@ -14,13 +14,16 @@
 
 const MONEY = '\\d{1,4}[,.]\\d{2}';
 const DOLLAR = '[$Ss58]?';
-const AT = '(?:@|©|®|&|6|a|e)';
+const AT = '(?:@|©|®|&|«|6|a|e)';
+// « @ » est parfois lu 6, 8, a ou e : accepté seulement devant une offre (« 3/ ») ou un prix (« $1.96 », « s1.96 »).
+const QTY_START = /^\d+(?:[,.]\d{1,3})?\s*(?:k[gq9a]|lb)?\s*(?:[@©®&«]|[68ae]\s+(?=\d+\s*\/|[$Ss]\s?\d))/i;
 // Ligne de quantité : « 2 @ … », « 1.475 kg @ … », « 3 6 3/84.98 » (6 = @ mal lu)
 const QTY_LINE = new RegExp(`^(\\d+(?:[,.]\\d{1,3})?)\\s*(k[gq9a]|lb)?\\s*${AT}\\s*(.*)$`, 'i');
-const INFO_LINE = /\bch\.?\s+ou\b|\bchacun\b|\bea\b\s+or|prix\s+r[ée]g|^[$Ss]?\s*\d+[,.]\d{2}\s*(?:ch|ea)\b/i; // « $5.99 ch ou 2/$11.00 »
+const INFO_LINE = /\bch\.?\s+ou\b|\bchacun\b|\bea\b\s+or|prix\s+r[ée]g|^[$Ss]?\s*\d+[,.]\d{2}\s*(?:ch|ea)\b|\b[l1I][mn]t\b\s*\d|\blimite\b/i; // « $5.99 ch ou 2/$11.00 »
 const SECTION = /^\d{1,3}\s*-\s*([A-ZÉÈÀÇ][A-ZÉÈÀÇ '&-]{3,})\s*$/;
 const SECTION_GLUED = new RegExp(`^\\d{2,3}\\s*-\\s*([A-ZÉÈÀÇ]{5,}(?: (?:ET|DE|DU|DES|ET LES) [A-ZÉÈÀÇ]{4,}| [A-ZÉÈÀÇ]{5,})?)\\S*\\s+(.*\\b${MONEY}\\s*[A-Z*]{0,4}\\W*)$`);
-const PRICE_END = new RegExp(`(-?${MONEY})\\s*\\$?\\s*[A-Z*]{0,4}\\W*$`);
+// Montant en fin de ligne, suivi au plus d'un code de taxe ; « 3,25% » (lait) n'est pas un montant.
+const PRICE_END = new RegExp(`(-?${MONEY})\\s*\\$?\\s*[A-Z*]{0,4}[^\\w%]*$`);
 const ONLY_PRICE = new RegExp(`^${DOLLAR}(-?${MONEY})\\s*[A-Z*]{0,4}\\W*$`);
 
 const num = (s) => parseFloat(String(s).replace(',', '.'));
@@ -30,6 +33,7 @@ const round = (n) => Math.round(n * 100) / 100;
 /** Nettoyage caractère par caractère d'une ligne. */
 export function cleanLine(l) {
   return l
+    .replace(/(\d)\s*[«»]\s*(?=[$Ss]?\d)/g, '$1 @ ')                 // « 4 «7,77 » : @ lu comme un guillemet
     .replace(/[|¦_~`"“”‘’»«…—]+/g, ' ')
     .replace(/(\d)\s*[,.]\s+(\d{2})\b/g, '$1,$2')               // « 4, 99 » -> « 4,99 »
     .replace(/(\d)\s+[,.](\d{2})\b/g, '$1,$2')                  // « 4 ,99 » -> « 4,99 »
@@ -46,8 +50,11 @@ export function cleanName(s) {
     .replace(/^\S{1,2}\s+(?=\(?\d{4,})/, '')                   // débris « sc », « È » devant un code
     .replace(/^\(\d{1,2}\)\s*/, '')                              // « (2)0333… »
     .replace(/^\d{4,14}\s+(?=\S*[A-Za-zÀ-ÿ])/, '')              // code-barres ou PLU
-    .replace(/\s+M[RAH][A-Za-z1]?\b\.?/g, '')                    // MRJ, MRy, MRI (taxe Provigo/Maxi)
-    .replace(/\s+(?:KB|FP|HMRJ)\b/g, '')
+    .replace(/^(?=\S*\d{6})\S{7,16}\s+(?=\S*[A-Za-zÀ-ÿ])/, '')   // code-barres avec un caractère mal lu (« 0603831374} »)
+    // Code de taxe Provigo/Maxi (MRJ, lu aussi MRy, MRI, MRU, HRJ, MK), seulement en fin de libellé ou devant le prix :
+    // « PEPSI MAX » garde son nom.
+    .replace(/\s+[MH][RK][A-Za-z1]?\.?(?=\s+-?\d+[,.]\d{2}\b|\s*$)/g, '')
+    .replace(/\s+(?:KB|FP[A-Z]?|HMRJ|FPMRJ)\b/g, '')
     // Débris en fin de libellé (bout de prix mal lu, pli du papier) : « CAROTT MINI à à » → « CAROTT MINI »
     .replace(/(?:\s+(?!(?:kg|g|ml|l|lb|un)\b)(?:[a-zà-ÿ]{1,2}|[^\sA-Za-z0-9À-ÿ%$*]+))+$/, '')
     .replace(/[\s.,:;'\-–]+$/, '')
@@ -111,6 +118,7 @@ export function cleanOcrLines(text) {
       continue;
     }
 
+    if (TAX_ONLY.test(line)) { if (pending) pending.ids.push(i); continue; } // code de taxe passé à la ligne (« FPMRJ »)
     if (INFO_LINE.test(line)) { if (pending) pending.ids.push(i); continue; } // « $5.99 ch ou 2/$11.00 » : le montant vient à la ligne suivante
 
     const q = pending && line.match(QTY_LINE);
@@ -150,39 +158,60 @@ export function cleanOcrLines(text) {
 
 /**
  * Reconstitue les lignes du reçu à partir des fragments lus un à un (mode « texte épars » de Tesseract).
- * Un reçu froissé ou photographié de biais a des lignes courbes : le prix, à droite, n'est pas à la même
- * hauteur que le nom, à gauche. On prolonge la pente de chaque ligne pour rattacher le fragment voisin.
+ *
+ * 1. Les fragments sont regroupés en lignes en suivant la pente d'ensemble du texte.
+ * 2. Les prix de la colonne de droite sont traités à part : sur un reçu courbé, froissé ou photographié de biais,
+ *    ils peuvent se trouver une ligne entière plus haut ou plus bas que leur produit. Ils sont attribués dans
+ *    l'ordre, de haut en bas, aux lignes qui attendent un prix (un produit, une ligne « 2 @ … »), jamais de
+ *    préférence à un titre de rayon ou à un code de taxe isolé (voir assignPrices).
+ *
  * @param {{text:string, x0:number, y0:number, x1:number, y1:number, slope?:number}[]} frags
- * @returns {{text:string, x0:number, y0:number, x1:number, y1:number, xc:number, yc:number, slope:number, h:number}[]}
- *   lignes de haut en bas ; (xc, yc) et slope décrivent la droite qui suit la ligne ; h : hauteur médiane du texte.
+ * @returns {{text:string, x0:number, y0:number, x1:number, y1:number, xc:number, yc:number, slope:number, h:number,
+ *   price?: {xc:number, yc:number}}[]}
+ *   lignes de haut en bas ; (xc, yc) et slope décrivent la droite qui suit la ligne ; h : hauteur médiane du texte ;
+ *   price : position du prix attribué, quand il vient de la colonne de droite.
  */
-export function rowsWithBoxes(frags) {
-  const F = frags
+export function rowsWithBoxes(frags, opts = {}) {
+  const all = frags
     .map((f) => ({ ...f, text: f.text.replace(/\s+/g, ' ').trim(), h: f.y1 - f.y0, cy: (f.y0 + f.y1) / 2 }))
     .filter((f) => f.text && f.h > 0);
-  if (!F.length) return [];
-  const hs = F.map((f) => f.h).sort((a, b) => a - b);
+  if (!all.length) return [];
+  const hs = all.map((f) => f.h).sort((a, b) => a - b);
   const H = hs[Math.floor(hs.length / 2)];
-  const slopes = F.filter((f) => f.x1 - f.x0 > 6 * H && Number.isFinite(f.slope)).map((f) => f.slope).sort((a, b) => a - b);
-  const S = slopes.length ? slopes[Math.floor(slopes.length / 2)] : 0;
+  const slopes = all.filter((f) => f.x1 - f.x0 > 6 * H && Number.isFinite(f.slope)).map((f) => f.slope).sort((a, b) => a - b);
+  const base = slopes.length ? slopes[Math.floor(slopes.length / 2)] : 0;
+  // Pente d'ensemble : médiane des lignes de base des fragments assez longs pour qu'elle se mesure.
+  const S = base;
+
+  // Colonne des prix : fragments faits d'un seul montant, alignés à droite (au moins trois pour parler de colonne).
+  const lone = all.filter((f) => COLUMN_PRICE.test(cleanLine(f.text)));
+  let column = [];
+  let right = Infinity; // bord droit de la colonne des prix, donc du texte du reçu
+  if (opts.column !== false && lone.length >= 3) {
+    const xs = lone.map((f) => f.x1).sort((a, b) => a - b);
+    right = xs[Math.floor(xs.length / 2)];
+    const width = Math.max(...all.map((f) => f.x1)) - Math.min(...all.map((f) => f.x0));
+    column = lone.filter((f) => Math.abs(f.x1 - right) < Math.max(2 * H, width * 0.06));
+    if (column.length < 3) { column = []; right = Infinity; }
+  }
+  const inColumn = new Set(column);
+  // Ce qui est à droite de la colonne des prix n'est pas sur le reçu (table, objets, reflets).
+  const F = all.filter((f) => !inColumn.has(f) && f.x0 < right + 2 * H);
+
   const headOf = (r) => r.reduce((a, b) => (b.x1 - b.x0 > a.x1 - a.x0 ? b : a));
-  const slopeOf = (r) => {
-    const head = headOf(r);
-    return head.x1 - head.x0 > 6 * H && Number.isFinite(head.slope) ? (head.slope + S) / 2 : S;
-  };
-  const rows = [];
+  const groups = [];
   for (const f of [...F].sort((a, b) => a.x0 - b.x0)) {
     let best = null, bestD = Infinity;
-    for (const r of rows) {
+    for (const r of groups) {
       const last = r[r.length - 1];
       if (last.x1 > f.x0 + H) continue; // chevauchement : pas sur la même ligne
-      const predicted = last.cy + slopeOf(r) * ((f.x0 + f.x1) / 2 - (last.x0 + last.x1) / 2);
+      const predicted = last.cy + S * ((f.x0 + f.x1) / 2 - (last.x0 + last.x1) / 2);
       const d = Math.abs(f.cy - predicted);
       if (d < bestD) { bestD = d; best = r; }
     }
-    if (best && bestD < 0.6 * H) best.push(f); else rows.push([f]);
+    if (best && bestD < 0.6 * H) best.push(f); else groups.push([f]);
   }
-  return rows
+  const rows = groups
     .sort((a, b) => a[0].cy - b[0].cy)
     .map((r) => {
       const head = headOf(r);
@@ -190,9 +219,101 @@ export function rowsWithBoxes(frags) {
         text: r.map((f) => f.text).join(' '),
         x0: Math.min(...r.map((f) => f.x0)), x1: Math.max(...r.map((f) => f.x1)),
         y0: Math.min(...r.map((f) => f.y0)), y1: Math.max(...r.map((f) => f.y1)),
-        xc: (head.x0 + head.x1) / 2, yc: head.cy, slope: slopeOf(r), h: H,
+        xc: (head.x0 + head.x1) / 2, yc: head.cy, slope: S, h: H,
       };
     });
+  if (!column.length) return rows;
+
+  const prices = column.sort((a, b) => a.cy - b.cy).map((f) => ({ text: f.text, xc: (f.x0 + f.x1) / 2, yc: f.cy, x0: f.x0, x1: f.x1, y0: f.y0, y1: f.y1 }));
+  const gaps = rows.slice(1).map((r, i) => r.yc - rows[i].yc).filter((d) => d > H * 0.6 && d < H * 3).sort((a, b) => a - b);
+  const pitch = gaps.length ? gaps[Math.floor(gaps.length / 2)] : H * 1.5;
+  const pairs = assignPrices(rows, prices, pitch);
+  const taken = new Set();
+  for (const [i, j] of pairs) {
+    const r = rows[i], p = prices[j];
+    taken.add(j);
+    r.text = `${r.text} ${p.text}`;
+    r.price = { xc: p.xc, yc: p.yc };
+    r.x1 = Math.max(r.x1, p.x1);
+  }
+  // Prix resté seul : gardé comme ligne à part (il peut compléter la ligne précédente, voir cleanOcrLines).
+  prices.forEach((p, j) => {
+    if (!taken.has(j)) rows.push({ text: p.text, x0: p.x0, x1: p.x1, y0: p.y0, y1: p.y1, xc: p.xc, yc: p.yc, slope: S, h: H });
+  });
+  const colX = Math.min(...prices.map((p) => p.x0));
+  rows.forEach((r) => { r.colX = colX; r.colX1 = right; });
+  return rows.sort((a, b) => (a.yc + a.slope * (colX - a.xc)) - (b.yc + b.slope * (colX - b.xc)));
+}
+
+const COLUMN_PRICE = new RegExp(`^[$]?-?${MONEY}-?\\s*[A-Z*]{0,3}$`);
+const TAX_ONLY = /^(?:[FPH]{0,2}M[RA][A-Za-z1]?|FP[A-Z]{0,3}|[FPTGHQ]{1,2})$/;
+
+/** Ce qu'une ligne du reçu attend de la colonne des prix. */
+export function rowKind(text, nextText = '') {
+  const t = cleanLine(text);
+  if (/^\d{1,3}\s*-\s*[A-ZÉÈÀÇ]{3,}/.test(t)) return 'section';   // « 22-PRODUITS LAITIERS »
+  if (INFO_LINE.test(t)) return 'info';                             // « $5.99 ch ou 2/$11.00 »
+  // « 2 @ $2.00 », « 1.475 kg @ $1.96/kg » : le prix unitaire n'est pas le montant ; il manque tant qu'un
+  // deuxième montant ne suit pas.
+  if (QTY_START.test(t)) return (t.replace(QTY_START, '').match(new RegExp(MONEY, 'g')) || []).length >= 2 ? 'priced' : 'qty';
+  if (PRICE_END.test(t)) return 'priced';                          // a déjà son montant
+  if (TAX_ONLY.test(t) || ((t.match(/[A-Za-zÀ-ÿ]/g) || []).length < 3 && !/\d{6}/.test(t))) return 'junk';
+  // Produit dont la quantité ou le poids suit : c'est cette ligne-là qui porte le montant.
+  const n = cleanLine(nextText);
+  if (n && (QTY_START.test(n) || INFO_LINE.test(n))) return 'head';
+  return 'product';
+}
+
+/**
+ * Attribue les prix de la colonne de droite aux lignes, dans l'ordre (programmation dynamique).
+ * Coût : écart vertical (en interlignes, au carré), prix laissé seul, ligne de produit laissée sans prix,
+ * prix donné à une ligne qui n'en attend pas (titre de rayon, code de taxe, ligne qui a déjà son montant).
+ * @returns {[number, number][]} paires [ligne, prix]
+ */
+export function assignPrices(rows, prices, pitch) {
+  const n = rows.length, m = prices.length;
+  if (!n || !m) return [];
+  const delta = (i, j) => prices[j].yc - (rows[i].yc + rows[i].slope * (prices[j].xc - rows[i].xc));
+  // Décalage d'ensemble entre la colonne et le texte (cadres de hauteurs différentes) : médiane des écarts au plus proche.
+  const nearest = prices.map((_, j) => rows.reduce((a, _r, i) => (Math.abs(delta(i, j)) < Math.abs(a) ? delta(i, j) : a), Infinity)).sort((a, b) => a - b);
+  const bias = nearest[Math.floor(nearest.length / 2)];
+  const kinds = rows.map((r, i) => rowKind(r.text, rows[i + 1]?.text));
+  const TAKE = { product: 0, qty: 0, head: 1.2, section: 3, info: 3, junk: 3, priced: 4 };
+  const NEED = { product: 1.5, qty: 1.5, head: 0, section: 0, info: 0, junk: 0, priced: 0 };
+  const LONE = 2.5;
+  const INF = 1e9;
+  const solve = (biasAt) => {
+    const dp = Array.from({ length: n + 1 }, () => new Float64Array(m + 1).fill(INF));
+    const from = Array.from({ length: n + 1 }, () => new Uint8Array(m + 1));
+    dp[0][0] = 0;
+    for (let i = 0; i <= n; i++) for (let j = 0; j <= m; j++) {
+      const c = dp[i][j];
+      if (c >= INF) continue;
+      if (i < n && c + NEED[kinds[i]] < dp[i + 1][j]) { dp[i + 1][j] = c + NEED[kinds[i]]; from[i + 1][j] = 1; }
+      if (j < m && c + LONE < dp[i][j + 1]) { dp[i][j + 1] = c + LONE; from[i][j + 1] = 2; }
+      if (i < n && j < m) {
+        const d = (delta(i, j) - biasAt(i)) / pitch;
+        if (Math.abs(d) <= 1.7) {
+          const v = c + TAKE[kinds[i]] + d * d;
+          if (v < dp[i + 1][j + 1]) { dp[i + 1][j + 1] = v; from[i + 1][j + 1] = 3; }
+        }
+      }
+    }
+    const pairs = [];
+    for (let i = n, j = m; i > 0 || j > 0;) {
+      const f = from[i][j];
+      if (f === 3) { pairs.push([i - 1, j - 1]); i--; j--; } else if (f === 1) i--; else j--;
+    }
+    return pairs.reverse();
+  };
+  // 1er passage avec le décalage d'ensemble ; 2e avec le décalage local observé (papier courbé : la colonne des
+  // prix glisse peu à peu, parfois d'une ligne entière, et ce glissement est le même pour les lignes voisines).
+  const first = solve(() => bias);
+  const local = rows.map((_, i) => {
+    const near = first.filter(([pi]) => Math.abs(pi - i) <= 5).map(([pi, pj]) => delta(pi, pj)).sort((a, b) => a - b);
+    return near.length >= 2 ? near[Math.floor(near.length / 2)] : bias;
+  });
+  return solve((i) => local[i]);
 }
 
 /** Même reconstitution, texte seul. */
@@ -203,6 +324,7 @@ export function rowsFromFragments(frags) {
 // ---------- Plusieurs lectures de la même photo : vote ligne par ligne, puis contrôle par le sous-total ----------
 
 const TAIL_PRICE = new RegExp(`(-?${MONEY})(\\s*\\$?\\s*[A-Z*]{0,4}\\W*)$`);
+const JUNK_TAIL_PRICE = new RegExp(`(-?${MONEY})(?:\\s+[^\\s\\d]{1,3}){1,3}\\W*$`);
 const normPrice = (p) => p.replace('.', ',');
 
 function lev(a, b) {
@@ -237,7 +359,10 @@ export function nameDistance(a, b) {
 export function consensus(cands) {
   const C = cands.map(cleanLine).filter(Boolean).map((t) => {
     const m = t.match(TAIL_PRICE);
-    return m ? { t, body: t.slice(0, m.index).trim(), price: normPrice(m[1]), tail: m[2] } : { t, body: t, price: null, tail: '' };
+    if (m) return { t, body: t.slice(0, m.index).trim(), price: normPrice(m[1]), tail: m[2] };
+    // Montant suivi de débris (« 1.79 EE EF », « 6.49 x es pce ») : au plus trois bouts de 3 caractères, sans chiffre.
+    const j = t.match(JUNK_TAIL_PRICE);
+    return j ? { t, body: t.slice(0, j.index).trim(), price: normPrice(j[1]), tail: '' } : { t, body: t, price: null, tail: '' };
   });
   if (!C.length) return { text: '', alts: [] };
   const votes = new Map();
@@ -247,15 +372,16 @@ export function consensus(cands) {
   // Un prix manqué est courant (pli, ombre), un prix inventé est rare : un seul prix lu suffit. Si moins de la
   // moitié des lectures le voient, la ligne sans prix reste une variante que le contrôle du sous-total peut préférer.
   const price = ranked.length ? ranked[0][0] : null;
-  // Libellé : lecture la plus proche de toutes les autres ; à deux lectures, la plus fournie en lettres.
-  const letters = (t) => (t.match(/[A-Za-zÀ-ÿ]/g) || []).length;
+  // Libellé : la lecture la plus proche de toutes les autres ; à égalité ou à deux lectures, la plus propre
+  // (un reçu est en majuscules et en chiffres : minuscules isolées et signes sont des débris de lecture).
+  const tidy = (t) => (t.match(/[A-ZÀ-Ý0-9]/g) || []).length - 2 * (t.match(/[^A-ZÀ-Ý0-9\s.,%&'’/()@$-]/g) || []).length;
   const bodies = C.filter((c) => /[A-Za-zÀ-ÿ0-9]{2}/.test(c.body)).length ? C.filter((c) => /[A-Za-zÀ-ÿ0-9]{2}/.test(c.body)) : C;
   let body = bodies[0];
-  if (bodies.length === 2) body = letters(bodies[1].body) > letters(bodies[0].body) * 1.15 ? bodies[1] : bodies[0];
+  if (bodies.length === 2) body = tidy(bodies[1].body) > tidy(bodies[0].body) ? bodies[1] : bodies[0];
   else if (bodies.length > 2) {
     let bestD = Infinity;
     for (const c of bodies) {
-      const d = bodies.reduce((a, o) => a + nameDistance(c.body, o.body), 0);
+      const d = bodies.reduce((a, o) => a + nameDistance(c.body, o.body), 0) - tidy(c.body) * 0.004;
       if (d < bestD - 1e-9) { bestD = d; body = c; }
     }
   }

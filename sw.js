@@ -1,5 +1,5 @@
 // Service worker : réseau d'abord pour l'app (mises à jour immédiates), cache pour le hors ligne.
-const VERSION = 'panier-v2.11.0';
+const VERSION = 'panier-v2.12.0';
 // Moteurs de lecture (OCR, PDF) : gros fichiers qui ne changent pas d'une version à l'autre de l'app.
 // Cache à part, gardé aux mises à jour : pas de nouveau téléchargement de 5 Mo, et lecture possible hors ligne.
 const ENGINES = 'panier-moteurs-v1';

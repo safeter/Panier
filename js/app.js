@@ -11,7 +11,7 @@ import { planCatalogue } from './catalogue.js';
 import { pushPending, pushDelete, pendingLines, newToken } from './sync.js';
 import { exportExcel, exportJSON } from './excel.js';
 
-export const APP_VERSION = '2.11.0';
+export const APP_VERSION = '2.12.0';
 const UNITS = ['unité', 'kg', 'sac', 'paquet', 'boîte', 'contenant', 'bouteille', 'pot', 'litre', 'carton', 'botte', 'pain', 'douzaine', 'tablette'];
 
 const state = {
@@ -577,7 +577,7 @@ function applyParsed(parsed, label, text = []) {
   const sum = sumDraft();
   const todo = state.draft.lines.filter((l) => !l.productId).length;
   // Le bas du reçu sert de contrôle : sous-total, sinon total ou montant payé moins les taxes.
-  const ref = photo ? expectedSum(parsed) : parsed.subtotal;
+  const ref = photo ? expectedSum(parsed, sum) : parsed.subtotal;
   const gap = ref != null ? Math.round((ref - sum) * 100) / 100 : null;
   const fixed = text.info?.fixed || 0;
   const check = gap == null

@@ -93,7 +93,7 @@ import { expectedSum } from '../js/pdfparse.js';
 const score = (lines) => {
   const p = parseReceiptText(lines);
   const sum = p.lines.reduce((a, l) => a + l.amount, 0);
-  const target = expectedSum(p);
+  const target = expectedSum(p, sum);
   const gap = target ? Math.abs(sum - target) : null;
   return { score: p.lines.length - (gap == null ? 0 : Math.min(10, gap)), exact: gap != null && gap <= 0.05 };
 };
@@ -175,4 +175,93 @@ test('géométrie des lignes : ancre, pente et étendue', () => {
   assert.equal(rows.length, 1);
   assert.equal(rows[0].text, 'LAIT 2% 2L 5,49');
   assert.deepEqual([rows[0].x0, rows[0].x1, rows[0].xc, rows[0].yc], [100, 780, 300, 115]);
+});
+
+// ---------- Colonne des prix, reçus Maxi, photo de côté ----------
+import { assignPrices, rowKind } from '../js/ocrclean.js';
+import { findDate } from '../js/pdfparse.js';
+
+test('ce qu’une ligne attend de la colonne des prix', () => {
+  assert.equal(rowKind('06038300666 SN FARMRS MARBRE MRJ'), 'product');
+  assert.equal(rowKind('22-PRODUITS LAITIERS'), 'section');
+  assert.equal(rowKind('FPMRJ'), 'junk');
+  assert.equal(rowKind('4 @ $7.77 ch'), 'qty');
+  assert.equal(rowKind('$7.77 lmt 4, $10.00 ch'), 'info');
+  assert.equal(rowKind("06780000206 GALLO HUILE D'OL MRJ", '$7.77 lmt 4, $10.00 ch'), 'head');
+  assert.equal(rowKind('T&T NORI 1.79'), 'priced');
+  assert.equal(rowKind('F=T.P.S 5% 3.98 @ 5.000%'), 'product');
+});
+
+// Positions relevées sur une vraie photo de reçu Maxi : dans le rayon laitier, le papier bombé met chaque prix
+// à la hauteur de la ligne du dessus (le 5,50 du fromage en face du titre « 22-PRODUITS LAITIERS »).
+const MAXI_ROWS = [
+  ['17670313333 T&T NORI', 464], ['FPMRJ', 492.5], ['77670330426 T&T WSB PNUT', 515], ['FPMRJ', 543.5],
+  ['22-PRODUITS LAITIERS', 564.5], ['06038300666 SN FARMRS MARBRE MRJ', 589], ['06038300766 PC MOZZARELLA MRJ', 613],
+  ['06038313741 PC CHED XTRA FRT MRJ', 636], ['27-FRUITS ET LEGUMES', 663.5], ['0578367017 BLEUETS MRJ', 688],
+  ['33-BOULANGERIE', 714.5], ['82684614104 PARISIAN BREAD MRJ', 735], ['35-CHARCUTERIE', 764.5],
+  ['06038313181 PC LAN POIT PLT MRJ', 785.5], ['62900268448 TRIO CHARCUT SEC MRJ', 811],
+];
+const MAXI_PRICES = [['1.79', 474], ['1.79', 521], ['5.50', 570], ['6.00', 595], ['6.00', 621], ['6.49', 674], ['4.00', 727], ['12.00', 779], ['5.00', 804.5]];
+
+test('colonne des prix décalée d’une ligne : chaque prix va à son produit, jamais au titre de rayon', () => {
+  const rows = MAXI_ROWS.map(([text, yc]) => ({ text, xc: 690, yc, slope: 0.02 }));
+  const prices = MAXI_PRICES.map(([text, yc]) => ({ text, xc: 935, yc }));
+  const got = assignPrices(rows, prices, 24.5).map(([i, j]) => `${MAXI_ROWS[i][0].replace(/^\d+ /, '').replace(/ MRJ$/, '')} ${MAXI_PRICES[j][0]}`);
+  assert.deepEqual(got, ['T&T NORI 1.79', 'T&T WSB PNUT 1.79', 'SN FARMRS MARBRE 5.50', 'PC MOZZARELLA 6.00', 'PC CHED XTRA FRT 6.00',
+    'BLEUETS 6.49', 'PARISIAN BREAD 4.00', 'PC LAN POIT PLT 12.00', 'TRIO CHARCUT SEC 5.00']);
+});
+
+test('reçu Maxi : offre avec limite, code de taxe à la ligne, taxes « F=T.P.S », date AA/MM/JJ', () => {
+  const lines = cleanOcrLines(`Maxi St-Laurent
+21-EPICERIE
+06038309593 PC QUATTRO FRMGG MRJ 4.45
+06780000206 GALLO HUILE D'OL MRJ
+$7.77 lmt 4, $10.00 ch
+4 «77 ch 31.08
+77670313333 T&T NORI 1.79
+FPMRJ
+0603831374} PC CHED XTRA FRT MRI 6.00
+47-AUTRES SERVICES
+05870316499 SC BRTL REUTL MX FPQ 0.40
+SOUS-TOTAL so.79
+F=T.P.S 5% 3.98 @ 5.000% 0.20
+P=TVQ 9.975% 3.98 @ 9.975% 0.40
+TOTAL 44.32
+Compte: MASTERCARD 44,32 CAD$
+DateTime: 26/11/14 09:11:42`);
+  const r = parseReceiptText(lines);
+  assert.deepEqual(r.lines.map((l) => [l.name, l.qty, l.amount]), [
+    ['PC QUATTRO FRMGG', 1, 4.45], ["GALLO HUILE D'OL", 4, 31.08], ['T&T NORI', 1, 1.79], ['PC CHED XTRA FRT', 1, 6], ['SC BRTL REUTL MX', 1, 0.4],
+  ]);
+  assert.equal(r.store, 'Maxi');
+  assert.equal(r.date, '2026-11-14');
+  assert.equal(r.taxes, 0.6);
+  const sum = r.lines.reduce((a, l) => a + l.amount, 0);
+  assert.equal(expectedSum(r, sum), 43.72); // total moins taxes
+  assert.equal(sum.toFixed(2), '43.72');
+});
+
+test('date sur deux chiffres : AA/MM/JJ ou JJ/MM/AA, jamais dans le futur', () => {
+  assert.equal(findDate('26/11/14 09:11'), '2026-11-14');
+  assert.equal(findDate('14/11/26 09:11'), '2026-11-14');
+  assert.equal(findDate('TPS # 1223-5922'), null);
+});
+
+test('sous-total mal lu : le total moins les taxes sert de contrôle', () => {
+  const r = parseReceiptText(['PAIN 3,00', 'LAIT 5,00', 'SOUS-TOTAL 0,79', 'TPS 0,40', 'TOTAL 8,40']);
+  assert.equal(expectedSum(r, 8), 8);
+  assert.equal(expectedSum(r), 0.79);
+});
+
+test('ligne de taxe précédée de débris : jamais un article, et la somme attendue en tient compte', () => {
+  const r = parseReceiptText(['PAIN 3,00', 'SAC 0,40 T', 'E F=T.P.S 5X 3.98 @ 5.000% 0,02', 'P=TVQ 9.975% 3.98 @ 9.975% 0,04', 'TOTAL 3,46']);
+  assert.deepEqual(r.lines.map((l) => l.name), ['PAIN', 'SAC']);
+  assert.equal(r.taxes, 0.06);
+  assert.equal(expectedSum(r, 3.4), 3.4);
+});
+
+test('code de taxe retiré seulement en fin de libellé', () => {
+  assert.equal(cleanName('PC LAN POIT PLT HRJ'), 'PC LAN POIT PLT');
+  assert.equal(cleanName('PEPSI MAX 2L'), 'PEPSI MAX 2L');
+  assert.equal(cleanName('06038300766 PC MOZZARELLA MRU 6.00'), 'PC MOZZARELLA 6.00');
 });

@@ -31,10 +31,11 @@ Application web installable (PWA), en français, pensée pour le téléphone.
 Tout se passe sur le téléphone (Tesseract.js et son modèle français, dans `vendor/tesseract/`) ; rien n'est envoyé.
 
 1. **Nettoyage** : niveaux de gris, puis chaque pixel est divisé par la luminosité locale du papier (ombre du téléphone, papier froissé).
-2. **Repérage** : lecture en mode « texte épars » ; les fragments sont regroupés en lignes en suivant la pente de chacune (reçu de biais ou froissé).
+0. **Sens de la photo** : une photo prise de côté est remise droite (le sens des lignes se lit au profil de l'encre ; entre les deux quarts de tour, le plus lisible est gardé). Une photo à l'envers est retournée si rien n'est lisible.
+2. **Repérage** : lecture en mode « texte épars » ; les fragments sont regroupés en lignes en suivant la pente du texte. Les prix de la colonne de droite sont attribués à part, dans l'ordre, aux lignes qui attendent un prix (un produit, une ligne « 2 @ … »), plutôt qu'à un titre de rayon ou à un code de taxe : sur un papier bombé, un prix peut se trouver une ligne entière plus haut que son produit.
 3. **Relecture** : chaque ligne est redressée, prolongée sur toute la largeur du reçu, et l'ensemble est relu comme un texte droit : un prix manqué à la première étape est retrouvé.
 4. **Mise en forme** (`js/ocrclean.js`) : codes-barres, codes PLU et codes de taxe retirés ; quantité, poids ou offre de la ligne suivante rattachés au produit et recalculés (« 2 @ 2/$11.00 », « 1.475 kg @ $1.96/kg ») ; rabais membre déduit ; rayons imprimés gardés comme indice de catégorie.
-5. **Contrôle** : la somme des lignes doit égaler le sous-total imprimé (à défaut, le total ou le montant payé moins les taxes). Si elle ne boucle pas, la photo est relue une deuxième fois à une autre échelle ; les lectures sont réunies par vote ligne par ligne, et un montant lu de deux façons est tranché par le sous-total.
+5. **Contrôle** : la somme des lignes doit égaler le sous-total imprimé, ou le total (ou le montant payé) moins les taxes ; si ces montants ne s'accordent pas entre eux, le plus proche de la somme est retenu. Si elle ne boucle pas, la photo est relue une deuxième fois à une autre échelle (15 secondes au plus) ; les lectures sont réunies par vote ligne par ligne, et un montant lu de deux façons est tranché par le sous-total.
 6. **Validation** : chaque ligne proposée montre l'image de la ligne sur le reçu. Un libellé proche d'un libellé déjà corrigé (à quelques lettres près) est rattaché au même produit. Un long reçu se prend en deux photos : la deuxième s'ajoute à la suite.
 
 Le reçu en cours de saisie est gardé sur l'appareil jusqu'à son enregistrement (rechargement, mise à jour de l'app, appareil photo qui ferme l'onglet).

@@ -30,14 +30,22 @@ const PASSES = [{ maxW: 1600 }, { maxW: 2200, minW: 1400 }];
 async function prepare(file, opts) {
   const o = { ...DEFAULTS, ...opts };
   const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  // Photo prise de côté ou à l'envers : remise droite (quart de tour vers la droite : 90 ; vers la gauche : 270).
+  const rot = ((o.rotate || 0) % 360 + 360) % 360;
+  const bw = rot % 180 ? bmp.height : bmp.width; // dimensions une fois la photo remise droite
+  const bh = rot % 180 ? bmp.width : bmp.height;
   // Les petites photos sont agrandies : Tesseract lit mieux des caractères d'au moins 25 px de haut.
-  const scale = bmp.width < o.minW ? o.minW / bmp.width : Math.min(1, o.maxW / bmp.width);
+  const scale = bw < o.minW ? o.minW / bw : Math.min(1, o.maxW / bw);
   const c = document.createElement('canvas');
-  const w = (c.width = Math.round(bmp.width * scale));
-  const h = (c.height = Math.round(bmp.height * scale));
+  const w = (c.width = Math.round(bw * scale));
+  const h = (c.height = Math.round(bh * scale));
   const g = c.getContext('2d', { willReadFrequently: true });
   g.imageSmoothingQuality = 'high';
-  g.drawImage(bmp, 0, 0, w, h);
+  if (rot === 90) { g.translate(w, 0); g.rotate(Math.PI / 2); }
+  else if (rot === 180) { g.translate(w, h); g.rotate(Math.PI); }
+  else if (rot === 270) { g.translate(0, h); g.rotate(-Math.PI / 2); }
+  g.drawImage(bmp, 0, 0, rot % 180 ? h : w, rot % 180 ? w : h);
+  g.setTransform(1, 0, 0, 1, 0, 0);
   bmp.close?.();
   const img = g.getImageData(0, 0, w, h);
   const d = img.data;
@@ -47,7 +55,45 @@ async function prepare(file, opts) {
   for (let i = 0, j = 0; j < out.length; i += 4, j++) d[i] = d[i + 1] = d[i + 2] = out[j];
   g.putImageData(img, 0, 0);
   c.scale = scale;
+  c.gray = out; // niveaux de gris nettoyés (0 = encre, 255 = papier), pour le test d'orientation
   return c;
+}
+
+/**
+ * Sens des lignes de texte dans une image nettoyée : 'h' (lignes horizontales, photo droite ou à l'envers)
+ * ou 'v' (photo prise de côté). Un texte fait alterner lignes d'encre et interlignes blancs : le profil de
+ * l'encre varie fortement d'une rangée à l'autre dans le sens perpendiculaire aux lignes.
+ */
+export function textAxis(gray, w, h) {
+  const rows = new Float64Array(h), cols = new Float64Array(w);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const ink = 255 - gray[y * w + x];
+    rows[y] += ink;
+    cols[x] += ink;
+  }
+  const rough = (p, n) => { // variation moyenne entre rangées voisines, rapportée à la longueur des rangées
+    let v = 0;
+    for (let i = 1; i < p.length; i++) v += Math.abs(p[i] - p[i - 1]);
+    return v / n;
+  };
+  return rough(cols, h) > rough(rows, w) * 1.25 ? 'v' : 'h';
+}
+
+/** Nombre de mots plausibles lus sur une petite version de la photo : sert à choisir entre deux sens. */
+async function legibility(worker, file, rotate) {
+  const canvas = await prepare(file, { maxW: 900, rotate });
+  await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: '11' });
+  const { data } = await worker.recognize(canvas, {}, { text: true });
+  return (data.text.match(/[A-Za-zÀ-ÿ]{4,}|\d[,.]\d{2}\b/g) || []).length;
+}
+
+/** Quart de tour à appliquer pour remettre la photo droite (0, 90 ou 270). */
+async function findRotation(worker, file) {
+  const small = await prepare(file, { maxW: 700 });
+  if (textAxis(small.gray, small.width, small.height) === 'h') return 0;
+  const a = await legibility(worker, file, 90);
+  const b = await legibility(worker, file, 270);
+  return Math.max(a, b) < 4 ? 0 : a >= b ? 90 : 270;
 }
 
 function stretch(Y) {
@@ -107,9 +153,9 @@ export function flatten(Y, w, h, B) {
 export function scoreRead(lines) {
   const p = parseReceiptText(lines);
   const sum = p.lines.reduce((a, l) => a + l.amount, 0);
-  const target = expectedSum(p);
+  const target = expectedSum(p, sum);
   const gap = target ? Math.abs(sum - target) : null;
-  return { score: p.lines.length - (gap == null ? 0 : Math.min(10, gap)), exact: gap != null && gap <= 0.05 };
+  return { score: p.lines.length - (gap == null ? 0 : Math.min(10, gap)), exact: gap != null && gap <= 0.05, count: p.lines.length };
 }
 
 // Le moteur reste chargé quelques minutes : la photo suivante (ou la deuxième moitié d'un long reçu) part aussitôt.
@@ -151,7 +197,8 @@ export function warmUp() {
 export async function photoToLines(file, onProgress = () => {}, opts = {}) {
   const e = await getEngine();
   try {
-    const plan = opts.single || opts.raw ? [{ ...opts }] : PASSES.slice(0, opts.maxPasses || PASSES.length).map((p) => ({ ...opts, ...p }));
+    let rotate = opts.rotate ?? await findRotation(e.worker, file);
+    const plan = (opts.single || opts.raw ? [{ ...opts }] : PASSES.slice(0, opts.maxPasses || PASSES.length).map((p) => ({ ...opts, ...p })));
     const groups = []; // lignes du reçu, de haut en bas : { xc, yc, slope, h, x0, x1, cands: [lectures] } en pixels de la photo
     let best = null;
     let view = null; // image nettoyée de la 1re lecture : sert aux vignettes de vérification
@@ -159,7 +206,21 @@ export async function photoToLines(file, onProgress = () => {}, opts = {}) {
       // Chaque lecture a deux étapes (repérage, puis relecture des lignes redressées) : une seule barre de progression.
       let stage = 0;
       e.onProgress = (p) => onProgress(stage ? 0.6 + p * 0.4 : p * 0.6, pass + 1);
-      const { rows, canvas } = await readOnce(e.worker, file, plan[pass], () => { stage = 1; });
+      // La deuxième lecture est un complément : au-delà de 15 s (photo très chargée), on garde la première.
+      const reading = readOnce(e.worker, file, { ...plan[pass], rotate }, () => { stage = 1; });
+      const got = pass === 0 ? await reading : await Promise.race([reading, new Promise((res) => setTimeout(() => res(null), opts.passTimeout ?? 15000))]);
+      if (!got) {
+        reading.catch(() => {});
+        if (engine === e) engine = null; // moteur occupé : arrêté, un neuf sera créé à la prochaine photo
+        e.worker.terminate().catch(() => {});
+        break;
+      }
+      let { rows, canvas } = got;
+      // Rien de lisible à la première lecture : la photo est peut-être à l'envers.
+      if (pass === 0 && opts.rotate == null && !opts.raw && !scoreRead(cleanOcrLines(rows.map((r) => r.cands[0]).join('\n'))).count) {
+        const flipped = await readOnce(e.worker, file, { ...plan[pass], rotate: rotate + 180 }, () => {});
+        if (scoreRead(cleanOcrLines(flipped.rows.map((r) => r.cands[0]).join('\n'))).count) { rotate += 180; ({ rows, canvas } = flipped); }
+      }
       if (opts.raw) return rows.map((r) => r.cands.at(-1));
       view = view || canvas;
       mergeRows(groups, rows);
@@ -170,7 +231,7 @@ export async function photoToLines(file, onProgress = () => {}, opts = {}) {
       if (res.exact) break;
     }
     const lines = best ? [...best.lines] : [];
-    const info = best ? { passes: best.passes, exact: best.exact, fixed: best.fixed } : { passes: 0, exact: false, fixed: 0 };
+    const info = best ? { passes: best.passes, exact: best.exact, fixed: best.fixed, rotate: rotate % 360 } : { passes: 0, exact: false, fixed: 0, rotate: 0 };
     Object.defineProperty(lines, 'info', { value: info });
     Object.defineProperty(lines, 'crops', { value: best && view && opts.crops !== false ? makeCrops(view, lines, best.boxes) : [] });
     return lines;
@@ -209,7 +270,9 @@ function lineBox(own, all) {
   const pct = (xs, q) => xs.slice().sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * q))];
   const X0 = pct(all.map((g) => g.x0), 0.05);
   const X1 = pct(all.map((g) => g.x1), 0.95);
-  const ys = own.flatMap((g) => [yAt(g, X0) - g.h * 1.15, yAt(g, X0) + g.h * 1.15, yAt(g, X1) - g.h * 1.15, yAt(g, X1) + g.h * 1.15]);
+  // Hauteur : celle du nom d'un bout à l'autre, élargie jusqu'au prix quand il est plus haut ou plus bas.
+  const ys = own.flatMap((g) => [yAt(g, X0) - g.h * 1.15, yAt(g, X0) + g.h * 1.15, yAt(g, X1) - g.h * 1.15, yAt(g, X1) + g.h * 1.15,
+    ...(g.priceY != null ? [g.priceY - g.h * 1.15, g.priceY + g.h * 1.15] : [])]);
   return { x0: X0 - own[0].h, x1: X1 + own[0].h, y0: Math.min(...ys), y1: Math.max(...ys) };
 }
 
@@ -246,7 +309,8 @@ async function readOnce(worker, file, opts, onSecondStage = () => {}) {
     const slope = bl && bl.x1 > bl.x0 ? (bl.y1 - bl.y0) / (bl.x1 - bl.x0) : NaN;
     frags.push({ text: l.text, ...l.bbox, slope });
   }
-  const rows = rowsWithBoxes(frags);
+  if (opts.debug) window.__frags = frags;
+  const rows = rowsWithBoxes(frags, opts.rows);
   if (!rows.length) return { rows: [], canvas };
   let again = rows.map(() => '');
   // Au-delà de 90 lignes, ce n'est pas un reçu lisible d'un coup (ou c'est du bruit) : pas de relecture.
@@ -274,6 +338,7 @@ async function readOnce(worker, file, opts, onSecondStage = () => {}) {
     canvas,
     rows: rows.map((r, i) => ({
       xc: r.xc / k, yc: r.yc / k, slope: r.slope, h: r.h / k, x0: r.x0 / k, x1: r.x1 / k,
+      priceY: r.price ? r.price.yc / k : null,
       cands: [r.text, again[i]].filter(Boolean),
     })),
   };
@@ -288,7 +353,8 @@ function rectify(canvas, rows) {
   const k = Math.max(1, Math.min(2.5, 34 / H));
   const pad = Math.round(H * 0.8);
   const X0 = Math.max(0, Math.min(...rows.map((r) => r.x0)) - pad);
-  const X1 = Math.min(canvas.width, Math.max(...rows.map((r) => r.x1)) + pad);
+  // Bord droit : celui de la colonne des prix quand il y en a une (au-delà, ce n'est plus le reçu).
+  const X1 = Math.min(canvas.width, (rows[0].colX1 != null && Number.isFinite(rows[0].colX1) ? rows[0].colX1 : Math.max(...rows.map((r) => r.x1))) + pad * 3);
   // Interligne : écart médian entre lignes voisines. La bande ne garde que sa ligne (un demi-interligne de
   // chaque côté), séparée des autres par du blanc : les lignes voisines n'y débordent pas.
   const gaps = rows.slice(1).map((r, i) => r.yc - rows[i].yc).filter((d) => d > H * 0.6 && d < H * 3).sort((a, b) => a - b);
@@ -302,17 +368,35 @@ function rectify(canvas, rows) {
   g.fillStyle = '#fff';
   g.fillRect(0, 0, out.width, out.height);
   g.imageSmoothingQuality = 'high';
-  rows.forEach((r, i) => {
+  // Colonne des prix : sur un papier courbé, le prix d'une ligne peut être plus haut ou plus bas que son nom.
+  // La bande est alors dessinée en deux parties : le nom à sa hauteur, le prix à la sienne.
+  const colX = rows[0].colX;
+  const split = colX != null ? colX - H * 0.6 : null;
+  const lineY = (r, x) => r.yc + r.slope * (x - r.xc);
+  const offs = rows.map((r) => (r.price ? r.price.yc - lineY(r, r.price.xc) : null));
+  const draw = (r, i, clipX0, clipX1, yShift) => {
     const mid = i * stripH + stripH / 2;
     g.save();
     g.beginPath();
-    g.rect(0, mid - band, out.width, band * 2);
+    g.rect(clipX0, mid - band, clipX1 - clipX0, band * 2);
     g.clip();
-    // Point (x, yc + s·(x − xc)) de la photo → (k·(x − X0), milieu de la bande)
+    // Point (x, yc + s·(x − xc) + décalage) de la photo → (k·(x − X0), milieu de la bande)
     const s = r.slope;
-    g.setTransform(k, -s * k, 0, k, -X0 * k, mid - k * (r.yc - s * r.xc));
+    g.setTransform(k, -s * k, 0, k, -X0 * k, mid - k * (r.yc - s * r.xc + yShift));
     g.drawImage(canvas, 0, 0);
     g.restore();
+  };
+  rows.forEach((r, i) => {
+    const sx = split == null ? out.width : (split - X0) * k;
+    // Prix à sa place habituelle, ou pas de colonne : la bande suit la ligne d'un bout à l'autre.
+    if (split == null || r.xc > split || (r.price && Math.abs(offs[i]) <= pitch * 0.5)) { draw(r, i, 0, out.width, 0); return; }
+    draw(r, i, 0, sx, 0);
+    // Prix nettement plus haut ou plus bas que le nom (papier bombé) : la partie droite est prise à sa hauteur.
+    if (r.price) { draw(r, i, sx, out.width, offs[i]); return; }
+    // Ligne sans prix attribué : on regarde quand même à droite (un prix manqué au repérage), sauf si ce qui
+    // s'y trouve est le prix d'une autre ligne.
+    const y = lineY(r, colX);
+    if (!rows.some((o) => o !== r && o.price && Math.abs(o.price.yc - y) < pitch * 0.5)) draw(r, i, sx, out.width, 0);
   });
   return { canvas: out, stripH, band, k, X0 };
 }

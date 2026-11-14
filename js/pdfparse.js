@@ -13,7 +13,10 @@ const STORES = [
 const MONEY = /(-?\d{1,4}(?:[  ]?\d{3})*[,.]\d{2})\s*\$?/g;
 const PAID = /(visa|mastercard|master card|amex|interac|d[ée]bit|cr[ée]dit|comptant|cash|paiement|montant pay)/i;
 const SKIP = /(type de trans|\bcompte\b|nombre d.articles|approuv|autoris|sous[- ]?total|^total|\btotal\b|\btps\b|\btvq\b|\bhst\b|\bgst\b|\bqst\b|taxe|\btax\b|livraison|frais|pourboire|paiement|visa|mastercard|amex|interac|débit|crédit|credit|solde|monnaie|change\b|économi|points?\b|consigne|subtotal|delivery|shipping|\btip\b|montant|balance|remboursement|carte cadeau|n° de commande|commande n|order #)/i;
-const TAX_LINE = /^\s*(?:\*+\s*)?(?:tps|tvq|tvh|tax(?:e|es)?|hst|gst|qst|pst)\b/i;
+// « TPS 0,20 », « *TVQ », « F=T.P.S 5% 3.98 @ 5.000% 0.20 » (Maxi, Provigo)
+// Un ou deux caractères parasites peuvent précéder sur une photo (« E F=T.P.S 5X 3.98 @ 5.000% 0,20 ») ;
+// le taux imprimé (5,000 % ou 9,975 %) signe aussi une ligne de taxe.
+const TAX_LINE = /^(?:\S{1,2}\s+)?\W*(?:[A-Z]\s*=\s*)?(?:t\.?p\.?s|t\.?v\.?q|tvh|tax(?:e|es)?|hst|gst|qst|pst)\b|@\s*(?:5[.,]000|9[.,]975)\s*%/i;
 const DISCOUNT = /(rabais|escompte|promo|coupon|discount|réduction|reduction|économie|prix des membres|prix membre|membre)/i;
 
 const num = (s) => parseFloat(String(s).replace(/[  ]/g, '').replace(',', '.'));
@@ -32,7 +35,19 @@ export function findDate(text) {
   if (m) return `${m[3]}-${m[2]}-${m[1]}`;
   m = text.match(/\b(20\d{2})\/(\d{2})\/(\d{2})\b/);
   if (m) return `${m[1]}-${m[2]}-${m[3]}`;
-  return null;
+  // Année sur deux chiffres : « 26/11/14 09:11 » (AA/MM/JJ, caisses Maxi et Provigo) ou « 14/11/26 » (JJ/MM/AA).
+  // On garde la lecture qui donne une date valide, pas dans le futur et la plus récente.
+  const now = new Date();
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  let best = null;
+  for (const d of text.matchAll(/(?<![\d/])(\d{2})\/(\d{2})\/(\d{2})(?![\d/])/g)) {
+    for (const [y, mo, da] of [[d[1], d[2], d[3]], [d[3], d[2], d[1]]]) {
+      if (+mo < 1 || +mo > 12 || +da < 1 || +da > 31) continue;
+      const iso = `20${y}-${mo}-${da}`;
+      if (iso <= today && iso >= '2015-01-01' && (!best || iso > best)) best = iso;
+    }
+  }
+  return best;
 }
 
 export function findStore(text) {
@@ -190,9 +205,13 @@ export function guessCategory(name, section = '') {
 /**
  * Montant auquel la somme des lignes doit arriver : le sous-total imprimé, sinon le total (ou le montant payé)
  * moins les taxes. null si rien n'est lisible au bas du reçu.
+ * Quand `sum` est donné et que ces montants ne s'accordent pas entre eux (un sous-total mal lu sur une photo),
+ * celui qui est le plus proche de la somme des lignes est retenu.
  */
-export function expectedSum(parsed) {
-  if (parsed.subtotal != null) return parsed.subtotal;
-  const total = parsed.total ?? parsed.paid;
-  return total != null ? Math.round((total - (parsed.taxes || 0)) * 100) / 100 : null;
+export function expectedSum(parsed, sum = null) {
+  const net = (t) => (t != null ? Math.round((t - (parsed.taxes || 0)) * 100) / 100 : null);
+  const cands = [parsed.subtotal, net(parsed.total), net(parsed.paid)].filter((v) => v != null && v > 0);
+  if (!cands.length) return null;
+  if (sum == null) return cands[0];
+  return cands.reduce((a, b) => (Math.abs(b - sum) < Math.abs(a - sum) ? b : a));
 }
